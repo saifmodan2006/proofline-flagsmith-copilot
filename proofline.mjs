@@ -1,234 +1,313 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, closeSync, openSync, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { stdin, stdout } from 'node:process';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 
-const apiRoot = 'api/v1/environments';
-const SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/;
-const SAFE_NAME = /^[a-z][a-z0-9_]{1,59}$/;
-const SAFE_EVENT = /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/;
-const cli = 'flagsmith';
+const DEMO_BRIEF = Object.freeze({
+  version: 1,
+  question: 'Will a clearer value proposition increase completed demo bookings?',
+  event: 'demo_booking_completed',
+  stack: 'React',
+});
+const EVENT = /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/;
+const ENV_KEY = /^(?!ser\.)[A-Za-z0-9][A-Za-z0-9_-]{5,119}$/i;
+const STAGES = /(?:^|[^a-z])(?:dev(?:elopment)?|test(?:ing)?|staging|sandbox|demo|qa|preview)(?:$|[^a-z])/i;
+const PROD = /(?:prod|live)/i;
+const STACKS = new Set(['React','JavaScript','Node.js','Python','Java','Go','Flutter']);
+const hash = value => createHash('sha256').update(value).digest('hex');
+const id = (value, label) => {
+  if (!Number.isSafeInteger(value?.id) || value.id <= 0) throw new Error(label + ' did not return a valid ID.');
+  return value.id;
+};
+const clean = value => typeof value === 'string' && !/[\p{Cc}\p{Cf}]/u.test(value);
+const exactKeys = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).sort().join(',') === keys.slice().sort().join(',');
 
-function redact(text = '') {
-  return text
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/(FLAGSMITH_API_KEY(?:_[A-Za-z0-9_]+)?\s*[=:]\s*)[^\s]+/gi, '$1[REDACTED]')
-    .replace(/("?(?:api_key|token|authorization|password)"?\s*:\s*")[^"]+("?)/gi, '$1[REDACTED]$2');
-}
-
-function invoke(args, input) {
-  // All command arguments are fixed strings or are validated against narrow
-  // allowlists below. JSON bodies travel over stdin, never through the shell.
-  const result = spawnSync(cli, args, {
-    input,
-    encoding: 'utf8',
-    shell: process.platform === 'win32',
-    windowsHide: true,
-    maxBuffer: 2 * 1024 * 1024,
-  });
-  if (result.error) throw new Error(`Could not run the Flagsmith CLI: ${redact(result.error.message)}`);
-  if (result.status !== 0) {
-    const detail = redact((result.stderr || result.stdout || '').trim());
-    throw new Error(`Flagsmith CLI exited with code ${result.status}.${detail ? `\n${detail}` : ''}`);
+export function planFromBrief(brief) {
+  if (!exactKeys(brief, ['version','question','event','stack']) || brief.version !== 1 ||
+      !clean(brief.question) || !brief.question.trim() || brief.question.length > 180 ||
+      typeof brief.event !== 'string' || !EVENT.test(brief.event) || !STACKS.has(brief.stack)) {
+    throw new Error('Invalid plan. Export a version 1 Proofline brief with a question (1–180 characters), exact case-sensitive event, and supported stack.');
   }
-  return (result.stdout || '').trim();
+  const stem = brief.event.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/_+$/, '').slice(0, 36);
+  return {
+    question: brief.question.trim(), event: brief.event, stack: brief.stack,
+    flag: 'proofline_' + stem + '_' + hash(brief.event).slice(0, 8),
+    metric: 'Proofline: ' + brief.event + ' occurrence',
+    experiment: 'Proofline: ' + brief.event,
+    allocation: { control: 50, outcome_led: 50 },
+    draft: { featureEnabled: false, defaultTreatmentWeight: 0, rolloutEnabled: false, rolloutPercentage: 0 },
+  };
 }
 
-function parseJson(output, label) {
-  const startObject = output.indexOf('{');
-  const startArray = output.indexOf('[');
-  const starts = [startObject, startArray].filter(index => index >= 0);
-  if (!starts.length) throw new Error(`${label} did not return JSON. Stop and inspect the CLI response; no follow-up write was attempted.`);
-  try {
-    return JSON.parse(output.slice(Math.min(...starts)));
-  } catch {
-    throw new Error(`${label} returned invalid JSON. Stop and inspect the CLI response; no follow-up write was attempted.`);
+function binding() {
+  const file = resolve('flagsmith.json');
+  let config;
+  try { config = JSON.parse(readFileSync(file, 'utf8')); }
+  catch { throw new Error('Run flagsmith init from the target repository and bind its test project and environment.'); }
+  const project = Number(config?.project);
+  const key = config?.environment;
+  if (!/^\d+$/.test(String(config?.project)) || !Number.isSafeInteger(project) || project < 1 ||
+      typeof key !== 'string' || !ENV_KEY.test(key)) {
+    throw new Error('Bind a numeric project ID and a client-side environment key in flagsmith.json. Never put a server key here.');
   }
-}
-
-function findByName(value, name, seen = new Set()) {
-  if (!value || typeof value !== 'object' || seen.has(value)) return null;
-  seen.add(value);
-  if (!Array.isArray(value) && value.name === name && value.id != null) return value;
-  for (const child of Object.values(value)) {
-    const found = findByName(child, name, seen);
-    if (found) return found;
+  let api;
+  try { api = new URL(config?.apiUrl || 'https://api.flagsmith.com'); }
+  catch { throw new Error('The binding contains an invalid Flagsmith API origin.'); }
+  if ((api.protocol !== 'https:' && !(api.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(api.hostname))) ||
+      api.username || api.password || api.pathname !== '/' || api.search || api.hash) {
+    throw new Error('Use a HTTPS Flagsmith API origin, or HTTP only for loopback development; no credentials, path or query.');
   }
-  return null;
+  return { file, project, key, origin: api.origin };
 }
 
-function findVariation(value, key, seen = new Set()) {
-  if (!value || typeof value !== 'object' || seen.has(value)) return null;
-  seen.add(value);
-  if (!Array.isArray(value)) {
-    const matchesKey = value.key === key || value.multivariate_feature_option_key === key;
-    const matchesValue = value.string_value === key || value.value === key;
-    if ((matchesKey || matchesValue) && value.id != null) return value;
-  }
-  for (const child of Object.values(value)) {
-    const found = findVariation(child, key, seen);
-    if (found) return found;
-  }
-  return null;
-}
-
-function getId(value, label) {
-  if (value && typeof value === 'object' && value.id != null) return value.id;
-  throw new Error(`${label} response did not include an id. Stop before the next operation and inspect the Flagsmith dashboard.`);
-}
-
-function selectedEnvironmentKey() {
-  let binding;
-  try {
-    binding = JSON.parse(readFileSync('flagsmith.json', 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      throw new Error('No flagsmith.json found in this repository. Run `flagsmith init` for the intended project/environment, then retry.');
+function cliAdapter(scope) {
+  return (args, body) => {
+    const [operation] = args;
+    const options = operation === '--version' ? [] : ['--no-input','--config-path',scope.file,'--api-url',scope.origin,
+      '--project',String(scope.project),'--environment',scope.key];
+    const result = spawnSync('flagsmith', [...args,...options], { input: body && JSON.stringify(body), encoding: 'utf8',
+      shell: false, windowsHide: true, timeout: 45_000, maxBuffer: 2 * 1024 * 1024 });
+    if (result.error || result.status !== 0) {
+      // Never include stderr/stdout or argv from a tool that owns credentials.
+      const kind = result.error?.code === 'ENOENT' ? 'CLI not installed' :
+        result.error?.code === 'ETIMEDOUT' ? 'timed out' : 'request failed';
+      throw new Error('Flagsmith ' + operation + ': ' + kind + '. Inspect this operation in the intended Flagsmith dashboard before retrying.');
     }
-    throw new Error(`Could not read flagsmith.json: ${redact(error.message)}`);
-  }
-  if (!binding || typeof binding.environment !== 'string' || !binding.environment) {
-    throw new Error('flagsmith.json has no selected environment. Run `flagsmith init` and choose the intended project/environment.');
-  }
-  if (binding.environment.startsWith('ser.')) {
-    throw new Error('flagsmith.json contains a server-side key. Move that key out of the file and configure the CLI securely before retrying.');
-  }
-  const environmentOverrides = Object.keys(process.env).filter(name => /^FLAGSMITH_ENVIRONMENT_KEY(?:_|$)/i.test(name));
-  if (environmentOverrides.length) {
-    throw new Error('A Flagsmith environment-key override is set. Remove the override and bind the intended environment in flagsmith.json before continuing.');
-  }
-  if (!SAFE_KEY.test(binding.environment)) {
-    throw new Error('The resolved Flagsmith environment key is invalid or server-side. No API call was made.');
-  }
-  return binding.environment;
+    if (operation === '--version') return result.stdout.trim();
+    if (operation === 'auth' || (operation === 'feature' && args[1] === 'variant')) return null;
+    try { return JSON.parse(result.stdout); }
+    catch { throw new Error('Flagsmith ' + operation + ' returned unrecognized JSON. No further write was sent.'); }
+  };
 }
 
-async function ask(rl, label, fallback = '') {
-  const suffix = fallback ? ` [${fallback}]` : '';
-  const answer = (await rl.question(`${label}${suffix}: `)).trim();
-  return answer || fallback;
+export function demoAdapter(scope, scenario) {
+  let feature, metric, experiment;
+  const api = 'api/v1/environments/' + scope.key + '/';
+  return (args, body) => {
+    const key = args.slice(0, 2).join(' ');
+    if (key === '--version') return 'flagsmith version 2.0.0';
+    if (key === 'auth status') return null;
+    if (key === 'api ' + api) return { project: scope.project, api_key: scope.key, name: scenario === 'production' ? 'Production' : 'Demo Sandbox' };
+    if (key === 'api ' + api + 'warehouse-connections/') return scenario === 'missing-warehouse' ? [] : [{id: 101, warehouse_type: 'flagsmith', status: 'connected'}];
+    if (key === 'feature list') return scenario === 'duplicate' ? [{name: 'proofline_demo_booking_completed_' + hash(DEMO_BRIEF.event).slice(0,8)}] : feature ? [feature] : [];
+    if (key === 'feature create') {
+      feature = {id: 201, name: args[2], enabled: args.includes('--enabled=false') ? false : true,
+        default_value: args[args.indexOf('--value')+1], variants: []};
+      return feature;
+    }
+    if (key === 'feature variant') {
+      feature.variants.push({id: 301, key: args[args.indexOf('--key')+1], value: args[args.indexOf('--value')+1], weight: Number(args[args.indexOf('--weight')+1])});
+      return null;
+    }
+    if (key === 'feature get') return feature;
+    if (key === 'api ' + api + 'experiment-metrics/' && body) {
+      if (scenario === 'metric-failure') throw new Error('Simulated Flagsmith metric rejection.');
+      metric = {id: 401, ...body};
+      return metric;
+    }
+    if (key === 'api ' + api + 'experiments/' && body) {
+      experiment = { id: 501, ...body, feature: { id: body.feature }, status: 'created', started_at: null };
+      return { id: experiment.id, status: experiment.status };
+    }
+    if (key.startsWith('api ' + api + 'experiment-metrics/?')) return { next: null, results: metric ? [metric] : [] };
+    if (key.startsWith('api ' + api + 'experiments/?')) return { next: null, results: experiment ? [experiment] : [] };
+    if (key === 'api ' + api + 'experiment-metrics/401/') return metric;
+    if (key === 'api ' + api + 'experiments/501/') return scenario === 'unsafe-readback'
+      ? {...experiment, experiment_rollout: {...experiment.experiment_rollout, enabled: true}} : experiment;
+    throw new Error('Unexpected adapter operation.');
+  };
+}
+
+const callApi = (run, path, body) => run(['api', path, '--method', body ? 'POST' : 'GET',
+  ...(body ? ['--input', '-'] : [])], body);
+const list = (value, label) => {
+  if (Array.isArray(value)) return value;
+  if (value && Array.isArray(value.results) && !value.next) return value.results;
+  throw new Error(label + ' could not be verified completely. No duplicate was created.');
+};
+
+export function inspect(scope, plan, run) {
+  const root = 'api/v1/environments/' + scope.key + '/';
+  const environment = callApi(run, root);
+  if (environment?.api_key !== scope.key || environment.project !== scope.project ||
+      !clean(environment.name) || environment.name.length > 120 ||
+      !STAGES.test(environment.name) || PROD.test(environment.name)) {
+    throw new Error('Target must resolve to the bound project and a clearly named non-production environment (Development, Test, Staging, Sandbox or equivalent).');
+  }
+  const connections = list(callApi(run, root + 'warehouse-connections/'), 'Warehouse check');
+  const connected = connections.filter(item => item.status === 'connected').map(item => id(item, 'Connected warehouse')).sort((a,b) => a-b);
+  if (!connected.length) throw new Error('No warehouse in connected state. Zero writes attempted. See the Flagsmith warehouse setup guide.');
+  const features = list(run(['feature','list','--include-archived','--json']), 'Feature list');
+  const metrics = list(callApi(run, root + 'experiment-metrics/?q=' + encodeURIComponent(plan.metric)), 'Metric list');
+  const experiments = list(callApi(run, root + 'experiments/?q=' + encodeURIComponent(plan.experiment)), 'Experiment list');
+  if (features.some(f => f.name === plan.flag) || metrics.some(m => m.name === plan.metric) ||
+      experiments.some(e => e.name === plan.experiment)) {
+    throw new Error('A matching flag, metric, or experiment already exists. Stop and inspect it in Flagsmith; Proofline never overwrites or resumes a partial draft.');
+  }
+  return {
+    root, environment: environment.name, warehouseCount: connected.length,
+    approvalId: hash(JSON.stringify({scope: {origin:scope.origin, project:scope.project, key:scope.key},
+      environment:environment.name, warehouseIDs:connected, plan})).slice(0,12),
+  };
+}
+
+function verifiedDraft(draft, plan, ids) {
+  const rollout = draft?.experiment_rollout;
+  return draft?.id === ids.experiment && draft?.name === plan.experiment &&
+    draft?.hypothesis === plan.question && (draft?.feature?.id ?? draft?.feature) === ids.flag &&
+    draft?.status === 'created' && draft?.started_at === null && rollout?.enabled === false &&
+    rollout?.rollout_percentage === 0 && rollout?.feature_state_value?.type === 'string' &&
+    rollout?.feature_state_value?.value === 'control' &&
+    Array.isArray(rollout.multivariate_feature_state_values) && rollout.multivariate_feature_state_values.length === 1 &&
+    rollout.multivariate_feature_state_values[0]?.multivariate_feature_option === ids.variant &&
+    rollout.multivariate_feature_state_values[0]?.percentage_allocation === plan.allocation.outcome_led &&
+    Array.isArray(draft.metrics) && draft.metrics.length === 1 && draft.metrics[0].metric === ids.metric &&
+    draft.metrics[0].expected_direction === 'increase';
+}
+
+export function apply({scope, plan, reviewed, run, record, approval}) {
+  if (approval !== 'CREATE ' + reviewed.approvalId) throw new Error('Approval did not match this plan. Zero writes attempted.');
+  const current = inspect(scope, plan, run);
+  if (current.approvalId !== reviewed.approvalId) throw new Error('Target or preflight changed after review. Zero writes attempted.');
+  const ids = {};
+  const step = (operation, fn) => {
+    record({ state: 'attempted', operation });
+    const result = fn();
+    record({ state: 'accepted', operation });
+    return result;
+  };
+  const root = current.root;
+  ids.flag = id(step('create_flag_disabled', () => run(['feature','create',plan.flag,'--value','control','--enabled=false','--json'])), 'Flag');
+  step('add_keyed_variant_zero_default_weight', () => run(['feature','variant','add',String(ids.flag),'--value','outcome_led','--key','outcome_led','--weight','0']));
+  const flag = run(['feature','get',String(ids.flag),'--json']);
+  if (flag?.id !== ids.flag || flag?.name !== plan.flag || flag?.enabled !== false ||
+      flag?.default_value !== 'control' || !Array.isArray(flag?.variants) || flag.variants.length !== 1 ||
+      flag.variants[0].key !== 'outcome_led' || flag.variants[0].value !== 'outcome_led' || flag.variants[0].weight !== 0) {
+    throw new Error('Flag read-back did not verify the disabled control and zero-weight keyed variant.');
+  }
+  ids.variant = id(flag.variants[0], 'Variant');
+  record({ state: 'verified', operation: 'flag_readback', flagId:ids.flag, variantId:ids.variant });
+
+  const metricBody = { name:plan.metric, aggregation:'occurrence', direction:'up', definition:{version:1,event:plan.event} };
+  ids.metric = id(step('create_occurrence_metric', () => callApi(run, root + 'experiment-metrics/', metricBody)), 'Metric');
+  const metric = callApi(run, root + 'experiment-metrics/' + ids.metric + '/');
+  if (metric?.id !== ids.metric || metric.name !== plan.metric || metric.aggregation !== 'occurrence' ||
+      metric.direction !== 'up' || metric.definition?.version !== 1 || metric.definition?.event !== plan.event) {
+    throw new Error('Metric read-back did not verify the exact event and direction.');
+  }
+  record({ state: 'verified', operation: 'metric_readback', metricId:ids.metric });
+
+  const experimentBody = { feature:ids.flag, name:plan.experiment, hypothesis:plan.question,
+    metrics:[{metric:ids.metric, expected_direction:'increase'}],
+    experiment_rollout:{enabled:false, rollout_percentage:0, feature_state_value:{type:'string',value:'control'},
+      multivariate_feature_state_values:[{multivariate_feature_option:ids.variant,percentage_allocation:plan.allocation.outcome_led}]} };
+  ids.experiment = id(step('create_disabled_experiment_draft', () => callApi(run, root + 'experiments/', experimentBody)), 'Experiment');
+  const draft = callApi(run, root + 'experiments/' + ids.experiment + '/');
+  if (!verifiedDraft(draft,plan,ids)) {
+    throw new Error('Experiment read-back did not prove the exact unstarted and traffic-disabled draft. Inspect the dashboard; no further write was sent.');
+  }
+  const receipt = { ...ids, status:draft.status, startedAt:draft.started_at, rolloutEnabled:draft.experiment_rollout.enabled,
+    rolloutPercentage:draft.experiment_rollout.rollout_percentage, allocation:plan.allocation };
+  record({ state:'verified', operation:'experiment_readback', ...receipt });
+  return receipt;
 }
 
 async function main() {
-  if (process.argv.includes('--help') || process.argv.includes('-h')) {
-    console.log('Proofline experiment setup — create a reviewed Flagsmith experiment draft.');
-    console.log('Run from a repository where Flagsmith CLI v2+ is authenticated and selected.');
-    console.log('The script never starts an experiment or sends traffic.');
-    process.exit(0);
+  const {values} = parseArgs({options:{
+    demo:{type:'boolean'}, scenario:{type:'string'}, plan:{type:'string'},
+    preview:{type:'boolean'}, approval:{type:'string'}, receipt:{type:'string'}, help:{type:'boolean',short:'h'}
+  }});
+  if (values.help) {
+    console.log('Proofline | Reviewed Flagsmith draft creation\n'+
+      '  node proofline.mjs --demo [--preview] [--scenario missing-warehouse]\n'+
+      '  node proofline.mjs --plan proofline-plan.json [--preview] [--receipt FILE]\n'+
+      'The live workflow requires typed approval in a terminal. It never starts an experiment.');
+    return;
   }
-
-  const rl = createInterface({ input: stdin, output: stdout });
+  if ((!values.demo && (values.scenario || values.approval)) ||
+      (values.scenario && !['missing-warehouse','duplicate','metric-failure','unsafe-readback','production'].includes(values.scenario))) {
+    throw new Error('Use a supported fixture scenario and use --approval only with --demo.');
+  }
+  let brief = DEMO_BRIEF;
+  if (values.plan) {
+    try { const stat = statSync(values.plan); if (!stat.isFile() || stat.size > 16_384) throw new Error(); brief=JSON.parse(readFileSync(values.plan,'utf8')); }
+    catch { throw new Error('The plan file could not be read as a small JSON Proofline brief.'); }
+  } else if (!values.demo) {
+    throw new Error('Export the brief from Proofline, then provide its path with --plan. Use --demo for a fixture.');
+  }
+  const plan = planFromBrief(brief);
+  const scope = values.demo ? {origin:'https://fixture.invalid',project:17,key:'fixture-test-key'} : binding();
+  const run = values.demo ? demoAdapter(scope,values.scenario) : cliAdapter(scope);
+  const mode = values.demo ? 'SIMULATED' : 'LIVE';
+  console.log('PROOFLINE | ' + (values.demo ? 'OFFLINE SIMULATION · no Flagsmith account contacted' : 'LIVE FLAGSMITH · read-only until approved'));
+  const version = run(['--version']);
+  if (Number(version.match(/\bv?(\d+)\.\d+\.\d+\b/)?.[1]) < 2 || !/\bv?\d+\.\d+\.\d+\b/.test(version)) {
+    throw new Error('Flagsmith CLI v2+ is required.');
+  }
+  run(['auth','status']);
+  const reviewed = inspect(scope, plan, run);
+  console.log([
+    'READ-ONLY PREFLIGHT PASSED',
+    '  Target: project #' + scope.project + ' / ' + reviewed.environment + ' · ' + scope.origin,
+    '  Connected warehouses: ' + reviewed.warehouseCount + ' · no name collisions',
+    'REVIEW PLAN ' + reviewed.approvalId,
+    '  Question: ' + plan.question,
+    '  App stack: ' + plan.stack + ' (instrumentation still requires review)',
+    '  Flag: ' + plan.flag + ' · disabled',
+    '  Exact event: ' + plan.event + ' · occurrence, increase',
+    '  Draft: control 50 / outcome_led 50 · rollout disabled · 0% enrolled',
+    '  Four planned writes; no start, traffic, app edits, or publication.',
+    '  Approval phrase: CREATE ' + reviewed.approvalId
+  ].join('\n'));
+  if (values.preview) {
+    console.log('Read-only preview. Zero writes attempted.');
+    return;
+  }
+  let approval = values.approval;
+  if (!approval && !process.stdin.isTTY) throw new Error('Use a terminal for typed approval, or --preview for read-only mode. Zero writes attempted.');
+  if (!approval) {
+    const rl = createInterface({input:process.stdin,output:process.stdout});
+    try { approval = (await rl.question('Type the exact approval phrase, or press Enter to stop: ')).trim(); }
+    finally { rl.close(); }
+  }
+  if (approval !== 'CREATE ' + reviewed.approvalId) throw new Error('Approval not granted for this plan. Zero writes attempted.');
+  const receiptFile = values.receipt ?? (values.demo ? null : 'proofline-receipt-' + reviewed.approvalId + '.jsonl');
+  let receiptFd;
+  if (receiptFile) {
+    try { receiptFd = openSync(receiptFile,'wx',0o600); }
+    catch { throw new Error('Could not create a new receipt file. Choose a new path. Zero writes attempted.'); }
+  }
+  let attempted = 0;
+  let accepted = 0;
+  function record(event) {
+    if (receiptFd !== undefined) appendFileSync(receiptFd,JSON.stringify({planId:reviewed.approvalId,mode,at:new Date().toISOString(),...event})+'\n');
+    if (event.state === 'attempted') attempted++;
+    if (event.state === 'accepted') accepted++;
+    console.log('  ' + event.state.toUpperCase() + ' · ' + event.operation);
+  }
   try {
-    const version = invoke(['--version']);
-    const major = Number(version.match(/(?:v)?(\d+)/)?.[1]);
-    if (!Number.isFinite(major) || major < 2) throw new Error(`Flagsmith CLI v2+ is required; found: ${redact(version)}`);
-    invoke(['auth', 'status']);
-    console.log(`\nFlagsmith CLI ${redact(version)} · authenticated session available.`);
-    console.log('The Admin API credential stays inside the Flagsmith CLI and is never requested or printed.');
-
-    const question = await ask(rl, '\nWhat do you want to test?', 'Will clearer value proposition copy increase completed demo bookings?');
-    const eventName = await ask(rl, 'Exact success event name (case-sensitive)', 'demo_booking_completed');
-    const environmentKey = selectedEnvironmentKey();
-    if (!SAFE_EVENT.test(eventName)) throw new Error('Use a simple event name containing letters, numbers, dots, underscores, or hyphens. Preserve its exact case.');
-
-    const flagName = `proofline_${eventName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 45)}`;
-    if (!SAFE_NAME.test(flagName)) throw new Error('The generated flag name is invalid. No API call was made.');
-    const experimentName = `Proofline: ${eventName}`;
-    const metricName = `${eventName} occurrence`;
-    const hypothesis = question.endsWith('.') ? question : `${question}.`;
-    const warehousePath = `${apiRoot}/${environmentKey}/warehouse-connections/`;
-
-    console.log('\nRead-only preflight: checking the repository-selected environment warehouse…');
-    const warehouse = parseJson(invoke(['api', warehousePath]), 'Warehouse check');
-    const connections = Array.isArray(warehouse)
-      ? warehouse
-      : (Array.isArray(warehouse.results) ? warehouse.results
-        : Array.isArray(warehouse.connections) ? warehouse.connections
-          : warehouse.id != null ? [warehouse] : []);
-    if (!Array.isArray(connections) || connections.length === 0) {
-      console.log('No warehouse connection was found. Stop here; Flagsmith Experimentation needs a connected warehouse.');
-      console.log('Setup guide: https://docs.flagsmith.com/experimentation/connect-a-warehouse');
-      return;
+    const receipt = apply({scope, plan, reviewed, run, record, approval});
+    console.log('VERIFIED ' + mode + ' DRAFT #' + receipt.experiment);
+    console.log('  Status: created · startedAt: null · rollout: disabled · traffic: 0%');
+    console.log('  Four accepted writes; flag, metric and draft independently read back.');
+    if (receiptFile) console.log('Audit receipt saved.');
+  } catch (error) {
+    if (receiptFd !== undefined) {
+      try { appendFileSync(receiptFd,JSON.stringify({planId:reviewed.approvalId,mode,at:new Date().toISOString(),state:'stopped',
+        attempted,accepted,unconfirmed:attempted-accepted})+'\n'); } catch {}
     }
-
-    console.log(`Warehouse check passed (${connections.length} connection${connections.length === 1 ? '' : 's'}).`);
-    console.log('\nREVIEW PLAN');
-    console.log(`  Flag: ${flagName} (control + outcome_led, 50/50)`);
-    console.log(`  Metric: ${metricName} (occurrence of ${eventName}, direction up)`);
-    console.log(`  Experiment: ${experimentName}`);
-    console.log('  Rollout: configured for 100%; experiment remains unstarted.');
-    console.log('  Writes: create flag, add keyed variant, create metric, create experiment draft.');
-    console.log('  Not included: app source edits, rollout start, synthetic traffic, or publishing.');
-    const approval = await rl.question('\nType CREATE DRAFT to apply these Flagsmith changes, or press Enter to stop: ');
-    if (approval.trim() !== 'CREATE DRAFT') {
-      console.log('No Flagsmith changes made.');
-      return;
-    }
-
-    const completed = [];
-    try {
-      console.log('\nCreating the feature flag…');
-      invoke(['feature', 'create', flagName, '--value', 'control', '--enabled']);
-      completed.push(`flag ${flagName}`);
-
-      console.log('Adding the keyed outcome_led variation…');
-      invoke(['feature', 'variant', 'add', flagName, '--value', 'outcome_led', '--key', 'outcome_led', '--weight', '0']);
-      completed.push('keyed variation outcome_led');
-
-      console.log('Reading back the flag and variation IDs…');
-      const featureData = parseJson(invoke(['feature', 'get', flagName, '--json']), 'Feature read-back');
-      const feature = findByName(featureData, flagName) || (featureData.id != null ? featureData : null);
-      const featureId = getId(feature, 'Feature');
-      const option = findVariation(feature, 'outcome_led');
-      const variationId = getId(option, 'Keyed variation');
-
-      const metricPayload = {
-        name: metricName,
-        aggregation: 'occurrence',
-        direction: 'up',
-        definition: { version: 1, event: eventName },
-      };
-      const metricPath = `${apiRoot}/${environmentKey}/experiment-metrics/`;
-      console.log('Creating the conversion metric…');
-      const metricData = parseJson(invoke(['api', metricPath, '--input', '-'], JSON.stringify(metricPayload)), 'Metric creation');
-      const metricId = getId(metricData, 'Metric');
-      completed.push(`metric ${metricName}`);
-
-      const experimentPayload = {
-        feature: featureId,
-        name: experimentName,
-        hypothesis,
-        metrics: [{ metric: metricId, expected_direction: 'increase' }],
-        experiment_rollout: {
-          enabled: true,
-          rollout_percentage: 100,
-          feature_state_value: { type: 'string', value: 'control' },
-          multivariate_feature_state_values: [
-            { multivariate_feature_option: variationId, percentage_allocation: 50 },
-          ],
-        },
-      };
-      const experimentPath = `${apiRoot}/${environmentKey}/experiments/`;
-      console.log('Creating the experiment draft…');
-      const experimentData = parseJson(invoke(['api', experimentPath, '--input', '-'], JSON.stringify(experimentPayload)), 'Experiment creation');
-      const experimentId = getId(experimentData, 'Experiment');
-      completed.push(`experiment ${experimentName} (id ${experimentId})`);
-
-      console.log('\nExperiment draft created successfully.');
-      console.log(`Completed: ${completed.join('; ')}.`);
-      console.log('The experiment was not started. Review the draft in Flagsmith and integrate SDK exposure/conversion events before any rollout.');
-      console.log('Flagsmith setup guide: https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent');
-    } catch (error) {
-      console.error(`\nStopped after ${completed.length ? completed.join('; ') : 'no completed writes'}.`);
-      throw error;
-    }
+    if (attempted) console.error('Stopped after ' + attempted + ' attempted and ' + accepted + ' accepted writes. An unconfirmed operation may have succeeded; inspect the dashboard. No automatic retry or rollback.');
+    throw error;
   } finally {
-    rl.close();
+    if (receiptFd !== undefined) closeSync(receiptFd);
   }
 }
 
-main().catch(error => {
-  console.error(`\nProofline stopped: ${redact(error.message)}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => { console.error('Proofline stopped: ' + error.message); process.exitCode = 1; });
+}

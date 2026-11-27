@@ -4,3 +4,7 @@ Thumbs.db
 .env.*
 !.env.example
 node_modules/
+# Machine-local configuration and artifacts
+flagsmith.json
+proofline-plan*.json
+proofline-receipt-*.jsonl

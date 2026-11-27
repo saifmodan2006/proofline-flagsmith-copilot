@@ -1,64 +1,71 @@
 # Proofline
 
-**An experiment copilot that turns product hunches into reviewable Flagsmith plans.**
+[Watch the Toggle Wars demo](https://youtu.be/mRXOqDGOk70) (unlisted, 1:44; local simulation, not a live Flagsmith account).
 
-Proofline is a local-first experiment copilot prototype for the Toggle Wars **AI Agents and Feature Flags** track. It helps a developer frame one test question, name the success event, review a two-variant hypothesis, and prepare a guarded prompt for a coding agent to continue from the app repository. A companion CLI can create the Flagsmith flag, metric, and unstarted experiment draft after a read-only preflight and an explicit typed approval.
+**From a product question to a Flagsmith draft that cannot enroll traffic.**
 
-## Why this project
+Proofline is a local-first experiment copilot for [Toggle Wars](https://www.wemakedevs.org/hackathons/flagsmith), **Track 02: AI Agents and Feature Flags**. Describe one change and its exact success event. Review the experiment plan in the browser, export it, and run a read-only preflight in the local CLI. Only an operator who reviews that exact plan and target can authorize draft creation.
 
-Flagsmith's official experimentation setup already has a capable coding-agent workflow. Proofline makes that workflow legible before the developer enters a repository-writing agent: a clear hypothesis, exact event name, keyed variations, allocation, pre-flight reminders, and an explicit review gate. The guardrail is central: creating an experiment draft is distinct from starting it, because starting locks the flag and rolls it out.
+Most setup wizards tell you what they sent. Proofline tells you what Flagsmith actually returned: the flag is disabled, the event matches exactly, and the experiment is unstarted with **rollout disabled and 0% enrollment**. A local receipt distinguishes an attempted write, CLI acceptance, and read-back verification.
 
-## Run the prototype
+## Try it without an account
 
-No build step or dependencies are needed. Open `index.html` in a browser, or serve the folder with any static file server. For example:
+Requires Node.js 20+ and optionally Python 3 to serve the browser UI. No package installation or credentials needed for the offline fixture.
 
-```powershell
-python -m http.server 4173
+```sh
+python3 -m http.server 4173 --bind 127.0.0.1
 ```
 
-Then open `http://localhost:4173`.
+Open **http://127.0.0.1:4173**. Review the example or change the question, exact event and SDK. Select **Review & stage plan**, then **Export CLI plan**. An edit clears the staged snapshot so an old plan cannot silently be exported. The browser never talks to a Flagsmith account.
 
-Try editing the question or success event, changing the stack, and selecting **Approve & stage plan**. This reveals a tailored, copyable agent prompt with explicit Flagsmith setup steps and safety checks.
+In another terminal:
 
-## What works in this prototype
+```sh
+node proofline.mjs --demo --preview
+node proofline.mjs --demo
+node proofline.mjs --demo --scenario missing-warehouse --preview
+```
 
-- Responsive experiment brief and variation review UI.
-- Editable question, event name, and stack, reflected in the proposed plan.
-- Draft approval gate before the copyable agent prompt is generated.
-- Prompt guardrails for checking event tracking, identity consistency, SDK support, CLI version, warehouse availability, and staged versus running state.
-- No API keys, admin tokens, project identifiers, or personal data are requested or stored.
+For the middle command, copy the displayed **CREATE …** phrase into the prompt. You should see a **VERIFIED SIMULATED DRAFT** receipt, disabled rollout and 0% enrollment. The last command deliberately blocks with zero writes. To try the export, run `node proofline.mjs --demo --plan /path/to/proofline-plan.json --preview` against the downloaded file.
 
-## Create a real Flagsmith draft
+This mode uses an in-memory Flagsmith fixture. Its IDs and outcome are simulated. The same preflight, approval and verification functions are used in live mode.
 
-The companion `proofline.mjs` uses the official Flagsmith CLI. It does not handle or print an Admin API key. Before running it:
+## Create a real draft in Flagsmith
 
-1. Install the [Flagsmith CLI](https://github.com/Flagsmith/flagsmith-cli) v2 or newer.
-2. Authenticate with `flagsmith login` and bind this repository to the intended project and environment with `flagsmith init`.
-3. Run `node proofline.mjs`, answer the experiment questions, and enter the selected environment key.
-4. Review the operations. Type `CREATE DRAFT` only when you want Proofline to create the flag, keyed variation, metric, and experiment draft.
+1. Use a disposable non-production project/environment with [Flagsmith Experimentation](https://docs.flagsmith.com/experimentation/create-an-experiment) and a [connected event warehouse](https://docs.flagsmith.com/experimentation/connect-a-warehouse).
+2. Install [Flagsmith CLI v2+](https://github.com/Flagsmith/flagsmith-cli), authenticate with `flagsmith login`, then use `flagsmith init` in the target app repository. Bind its numeric project ID and **client-side** environment key in `flagsmith.json`. Use a clearly named non-production environment such as Development, Test, Staging, or Sandbox. Do not place Admin API or server-side keys in the repository, export or prompt.
+3. From the same app repository, pass your downloaded brief to Proofline. Use absolute paths if it is elsewhere:
 
-The CLI checks for a warehouse before writing and stops on errors. It never starts the experiment or sends traffic. It does not edit the app's SDK code; use the generated agent prompt to propose those source changes separately, then review the diff.
+   ```sh
+   node /path/to/proofline.mjs --plan /path/to/proofline-plan.json --preview
+   node /path/to/proofline.mjs --plan /path/to/proofline-plan.json
+   ```
 
-## Scope and current limits
+4. Review the target, question, event and planned effects. Type the exact **CREATE …** phrase when ready. The phrase binds the brief to the API origin, project, environment and connected warehouse; Proofline rechecks before writing. Press Enter instead to stop.
+5. Inspect the new draft in Flagsmith. The CLI writes a local `proofline-receipt-<plan-id>.jsonl` by default, with sanitized states and object IDs; it refuses to replace existing receipts. Use `--receipt /path/to/new.jsonl` for an explicit destination.
 
-The browser preview is a front-end demo. The Flagsmith connection is deliberately labeled **not connected**. Its pre-flight indicators illustrate checks; they do not query a Flagsmith account. Approving the demo only generates a prompt locally. The separate CLI companion provides the real account workflow when run in an authenticated, bound repository. It does not modify app code, start rollout, or send traffic.
+### What live mode does
 
-The next product step is to connect the browser preview to the CLI companion, inspect SDK event support from the target repo, and show the exact generated source diff alongside the remote setup plan. Experiment start and synthetic traffic should remain separate, explicit actions.
+| Stage | Flagsmith interaction |
+| --- | --- |
+| Preflight | Reads the exact environment, checks a connected warehouse and checks resource names for duplicates. |
+| After typed approval | Creates a disabled project flag with the value `control`; adds the keyed `outcome_led` variant at **0% default weight**; creates an occurrence metric linked to the case-sensitive SDK event; creates a draft experiment with **0% traffic and rollout disabled**. |
+| Verification | Reads the flag, metric and draft back independently. Checks the linked IDs, exact event, unstarted status, disabled rollout and 0% enrollment. The draft stores a 50/50 *future* split, not traffic allocation today. |
+| On failure | Stops; does not automatically retry, edit existing resources, start, or roll back. An interrupted write may have reached Flagsmith; inspect the local receipt and dashboard before any next action. |
 
-## Product demo narrative
+The APIs can still create persistent project resources even though no rollout is enabled. A non-production environment name is a guardrail, not proof a project is disposable. The local tool cannot prevent a separate operator or automation from changing the draft after verification.
 
-1. Start with a real product question: will clearer value proposition copy improve demo bookings?
-2. Show how that maps to the exact `demo_booking_completed` event and two keyed variations.
-3. Point out the identity-matching and warehouse checks: without those, experiment results are not trustworthy.
-4. Approve the plan and copy the repository-aware agent prompt.
-5. Show that approval stages setup only; the experiment is still not running.
+## Verification
 
-## Hackathon information
+```sh
+node --test proofline.test.mjs
+```
 
-Prepared for WeMakeDevs' Flagsmith experimentation hackathon. Its page currently presents Track 02 as **AI Agents and Feature Flags**. Treat the schedule and submission details as tentative until the organizers confirm them.
+The tests exercise browser-format input, preview, production and duplicate guards, wrong or stale approval, partial write failures, unsafe read-back, and the no-overwrite audit receipt. The demo does **not** claim a remotely verified Flagsmith draft or SDK exposure/conversion tracking. Those depend on an authorized Flagsmith environment, warehouse, and the target app. The optional generated coding-agent prompt helps locate SDK instrumentation, but Proofline never edits source or sends user events.
 
-## References
+## Project map
 
-- [Hackathon brief](https://www.wemakedevs.org/hackathons/flagsmith)
-- [Flagsmith: Set up an experiment with a coding agent](https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent)
-- [Flagsmith: Run an experiment](https://docs.flagsmith.com/experimentation/run-an-experiment)
+- `index.html`, `app.js`, `styles.css`: responsive local review and export.
+- `proofline.mjs`: plan validation, approval, Flagsmith CLI adapter and audit receipt.
+- `proofline.test.mjs`: repeatable fixture and CLI entry-point tests.
+- [Flagsmith agent setup docs](https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent): upstream command and experiment API reference.

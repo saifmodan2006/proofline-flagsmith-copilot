@@ -1,44 +1,36 @@
-# Submission draft — Proofline
+# Proofline · Toggle Wars submission
 
-## Track
+**Title:** Proofline: Approval-first Flagsmith experiments
+**Track:** 02 · AI Agents and Feature Flags
+**Repository:** https://github.com/saifmodan2006/proofline-flagsmith-copilot
+**Demo video (unlisted):** https://youtu.be/mRXOqDGOk70
 
-AI Agents and Feature Flags (Track 02, as listed on the hackathon page).
+**Flagsmith parts:** Feature flags, Experimentation, Flagsmith CLI, Flagsmith API
 
-## One-line pitch
+## What did you build, and what problem does it solve?
 
-Proofline turns a product hunch into a reviewable Flagsmith experiment plan, with the warehouse, event, identity, and rollout checks that keep a fast experiment trustworthy.
+I built Proofline for product engineers who want an AI coding agent to help set up experiments without giving it permission to launch one. A developer starts with a product question and an exact success event. They review the hypothesis, variants, allocation and metric in the browser, then export a structured plan for the CLI.
 
-## Project description
+The CLI checks the target and warehouse before writing anything. It asks the reviewer for an approval phrase tied to the exact plan, rechecks the environment, and stages a disabled flag and an unstarted experiment at zero percent traffic. It reads the flag, metric and experiment back and leaves an audit receipt. Starting the experiment and instrumenting the app remain separate decisions.
 
-Teams often jump from “let’s A/B test this” straight into code and flag configuration. Proofline gives developers a deliberate checkpoint in between. Describe the change and what success means; Proofline drafts the hypothesis, event-backed metric, keyed variations, traffic split, and repository-aware coding-agent prompt. It highlights the checks that matter for valid results—SDK event support, consistent user identity, a connected warehouse, and an exact event name—before the developer applies changes.
+## Track 2: How does your agent work with Flagsmith?
 
-Approval stages the plan for review. It does not start the experiment. The eventual local CLI adapter will use the official Flagsmith CLI, show proposed API and source changes, and keep credentials outside the repository. Starting a rollout remains a separate human action because it locks the flag and exposes the change to users.
+Proofline uses the official Flagsmith CLI for management commands and calls the Flagsmith Experimentation endpoints through the CLI. It turns four manual setup operations into one reviewable command path: create the disabled flag, add a keyed treatment with zero default weight, create the occurrence metric, and create the disabled experiment draft. I have not benchmarked time saved. A human approves the target and exact plan in the terminal before writes are allowed. The walkthrough tests the workflow against a local simulator, not a live Flagsmith organization. It shows the missing-warehouse and wrong-approval stops, followed by a read-back-verified fixture draft with no rollout or traffic.
 
-## What is demonstrable today
+## Feedback for Flagsmith
 
-The included local prototype demonstrates brief-to-hypothesis planning, variation and metric review, the pre-flight checklist, a human approval gate, and generation of the guarded agent prompt. It is intentionally a demo: it does not yet connect to Flagsmith, inspect a repository, write code, or start an experiment. Do not describe those integrations as completed in the submission.
+I liked that the CLI and Experimentation API make the flag, event-backed metric and rollout configuration explicit. An official non-mutating dry run that returns the exact effect on the selected environment would make these workflows easier to review. I'd also like a first-class draft transaction that can link those resources without any chance of enrolling users and return a structured receipt or partial-failure status.
 
-A separate `proofline.mjs` CLI companion has been added for the live Flagsmith draft workflow. It has not been run against a real account/environment yet; demonstrate that only after an authenticated CLI session and a non-production environment with a warehouse are available.
+## Reproduce the working demo
 
-## Demo video outline (about 90 seconds)
+Run from the repository root:
 
-1. **Problem (0:00–0:12):** A team wants to improve demo bookings but risks testing vague copy or measuring the wrong thing.
-2. **Brief (0:12–0:28):** Enter the experiment question and the exact `demo_booking_completed` success event; show the React stack selection.
-3. **Plan (0:28–0:48):** Review the control and keyed treatment, 50/50 allocation, and occurrence metric.
-4. **Guardrails (0:48–1:05):** Explain identity consistency, SDK event support, and warehouse availability. Be clear that account checks are simulated in this prototype.
-5. **Approval (1:05–1:20):** Stage and copy the agent prompt. Point out that no flag is started and no user traffic is changed.
-6. **Close (1:20–1:30):** Describe the next step: a local CLI adapter that inspects the real repo and Flagsmith environment, presents exact diffs, and applies only what a human approves.
+```sh
+node proofline.mjs --demo --preview
+node proofline.mjs --demo --scenario missing-warehouse --preview
+node proofline.mjs --demo --approval 'CREATE invalid'
+```
 
-## Before claiming real integration
+For the successful fixture run, pass the exact phrase printed by the preview via `--approval`. Use `--receipt` with a new destination to save the event log. The local simulator does not contact Flagsmith. The live adapter requires a separately authenticated CLI, a development environment, and a connected warehouse; no live rollout or signup outcome is claimed.
 
-- Implement and demonstrate the local Flagsmith CLI/API adapter.
-- Connect a real development environment with experimentation and an eligible warehouse.
-- Show one real SDK exposure and conversion event using the same stable identity.
-- Verify an experiment draft in the Flagsmith dashboard; keep start/rollout separate.
-- Capture an honest demo video and add the public repository/deployment links required by the organizers.
-
-## Organizer details to confirm
-
-The signed-in WeMakeDevs account was verified in Chrome. On 12 Nov 2026, the Flagsmith event's **Submit your project** link opened `/hackathons/flagsmith/submit`, which displayed **“No submissions for this one.”** The project cannot be submitted through the portal yet.
-
-The overview currently displays Nov 26–29, 2026, but treat those dates as provisional until the organizers confirm them. Confirm the final schedule and submission deadline before planning around them.
+[Organizer rules](https://www.wemakedevs.org/hackathons/flagsmith/rules) · [Submission form](https://www.wemakedevs.org/hackathons/flagsmith/submit)
