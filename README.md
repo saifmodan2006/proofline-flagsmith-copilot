@@ -55,17 +55,38 @@ This mode uses an in-memory Flagsmith fixture. Its IDs and outcome are simulated
 
 The APIs can still create persistent project resources even though no rollout is enabled. A non-production environment name is a guardrail, not proof a project is disposable. The local tool cannot prevent a separate operator or automation from changing the draft after verification.
 
+## Review a receipt offline
+
+A judge or teammate can review a receipt without a Flagsmith account, the plan brief, or any API credentials. Use a new filename for each recorded run:
+
+```sh
+# Generate a simulated receipt (type the printed approval phrase).
+node proofline.mjs --demo --receipt proofline-receipt-demo.jsonl
+node proofline.mjs --review-receipt proofline-receipt-demo.jsonl
+```
+
+Pass a live run’s `proofline-receipt-<plan-id>.jsonl` to the same command. The reviewer checks the event order, plan and mode consistency, write counts, object IDs, and the final rollout state. It reads the file without editing it, invoking Flagsmith, or echoing raw receipt content.
+
+| Result | Exit | What it means |
+| --- | --- | --- |
+| **Verified zero traffic** | `0` | Four accepted writes and all three read-backs are present; the final record shows an unstarted draft, rollout disabled and 0% enrollment. The 50/50 split is for a future rollout. |
+| **Incomplete** | `2` | The journal stopped or ended before the final read-back. An attempted but unconfirmed write may still have reached Flagsmith; inspect the dashboard before retrying. |
+| **Malformed** | `1` | The file cannot be read, contains an invalid record, or conflicts with the expected journal. No verification claim. |
+
+A receipt is unsigned, local evidence about the recorded run. It does not authenticate the file, recheck the current remote state, or establish that a simulated run created a real draft.
+
 ## Verification
 
 ```sh
 node --test proofline.test.mjs
 ```
 
-The tests exercise browser-format input, preview, production and duplicate guards, wrong or stale approval, partial write failures, unsafe read-back, and the no-overwrite audit receipt. The demo does **not** claim a remotely verified Flagsmith draft or SDK exposure/conversion tracking. Those depend on an authorized Flagsmith environment, warehouse, and the target app. The optional generated coding-agent prompt helps locate SDK instrumentation, but Proofline never edits source or sends user events.
+The tests exercise browser-format input, preview, production and duplicate guards, wrong or stale approval, partial write failures, unsafe read-back, the no-overwrite audit receipt, and offline review of complete, partial, and malformed receipts. The demo does **not** claim a remotely verified Flagsmith draft or SDK exposure/conversion tracking. Those depend on an authorized Flagsmith environment, warehouse, and the target app. The optional generated coding-agent prompt helps locate SDK instrumentation, but Proofline never edits source or sends user events.
 
 ## Project map
 
 - `index.html`, `app.js`, `styles.css`: responsive local review and export.
 - `proofline.mjs`: plan validation, approval, Flagsmith CLI adapter and audit receipt.
+- `proofline-review.mjs`: offline receipt validation and review output.
 - `proofline.test.mjs`: repeatable fixture and CLI entry-point tests.
 - [Flagsmith agent setup docs](https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent): upstream command and experiment API reference.

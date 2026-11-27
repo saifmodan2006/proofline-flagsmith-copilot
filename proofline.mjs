@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { formatReceiptReview, reviewReceiptFile } from './proofline-review.mjs';
 
 const DEMO_BRIEF = Object.freeze({
   version: 1,
@@ -220,13 +221,21 @@ export function apply({scope, plan, reviewed, run, record, approval}) {
 async function main() {
   const {values} = parseArgs({options:{
     demo:{type:'boolean'}, scenario:{type:'string'}, plan:{type:'string'},
-    preview:{type:'boolean'}, approval:{type:'string'}, receipt:{type:'string'}, help:{type:'boolean',short:'h'}
+    preview:{type:'boolean'}, approval:{type:'string'}, receipt:{type:'string'}, 'review-receipt':{type:'string'}, help:{type:'boolean',short:'h'}
   }});
   if (values.help) {
     console.log('Proofline | Reviewed Flagsmith draft creation\n'+
       '  node proofline.mjs --demo [--preview] [--scenario missing-warehouse]\n'+
       '  node proofline.mjs --plan proofline-plan.json [--preview] [--receipt FILE]\n'+
+      '  node proofline.mjs --review-receipt proofline-receipt.jsonl\n'+
       'The live workflow requires typed approval in a terminal. It never starts an experiment.');
+    return;
+  }
+  if (Object.hasOwn(values,'review-receipt')) {
+    if (Object.keys(values).length !== 1) throw new Error('Use --review-receipt alone. It does not run the Flagsmith workflow.');
+    const result = reviewReceiptFile(values['review-receipt']);
+    console.log(formatReceiptReview(result));
+    process.exitCode = {verified:0, incomplete:2, malformed:1}[result.outcome];
     return;
   }
   if ((!values.demo && (values.scenario || values.approval)) ||
